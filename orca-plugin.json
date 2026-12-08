@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "chatstamp",
   "name": "ChatStamp",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "description": "把 Orca 里各代理的会话标题收成 MMDD｜类型｜主题。Transcripts use orca agent read. When the opening user message is outside the newest 100 entries, this plugin read-only opens the local private database agent-session-domain.db (SQLite mode=ro; path follows ORCA_USER_DATA_PATH or Orca's per-OS user-data directory) and will drop that direct read once a CLI or Host API can return opening messages. Last written titles are stored in storage:own and removed on uninstall.",
   "license": "MIT",
-  "repository": "https://github.com/iosrxwy/ChatStamp",
+  "repository": "https://github.com/Chaoc2624/ChatStamp",
   "cover": {
     "path": "images/cover.png",
     "alt": "整理后的会话列表，标题为 MMDD｜类型｜主题"

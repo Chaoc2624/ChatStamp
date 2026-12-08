@@ -42,6 +42,12 @@ _UNCLEAR_PREFIXES = (
     "git ",
 )
 _FENCE = re.compile(r"```.*?```", re.S)
+_SYS_BLOCK = re.compile(r"<<<.*?>>>", re.S)
+_ORCA_LINE = re.compile(r"(?im)^\s*\[orca:[^\n]*$")
+_ORCA_INLINE = re.compile(r"\[orca:[^\]]*\]", re.I)
+_ATTACHMENT = re.compile(r"\[(?:image|file|audio|video|attachment)(?:\s*#\d+)?\]", re.I)
+_MD_HEADING = re.compile(r"(?m)^\s*#+\s*")
+_MD_EMPH = re.compile(r"\*{2,}|_{2,}")
 _SECRET = re.compile(
     r"\b(sk-[A-Za-z0-9_-]{8,}|gh[opsu]_[A-Za-z0-9_]{8,}|github_pat_\w{8,})\b"
 )
@@ -106,7 +112,7 @@ def title_is_clear(title: str) -> bool:
 
 def guess_type(text: str, locale: str) -> str:
     rules = (
-        ("修复", "fix", ("修复", "闪退", "崩溃", "报错", "失效", "无法", "卡死", "bug", "crash", "fix")),
+        ("修复", "fix", ("修复", "排查", "闪退", "崩溃", "报错", "失效", "无法", "卡死", "bug", "crash", "fix")),
         ("优化", "perf", ("优化", "卡顿", "性能", "perf", "slow", "lag")),
         ("发布", "release", ("发布", "打包", "上传", "release")),
         ("设计", "design", ("设计", "圆角", "布局", "配色", "design", "layout")),
@@ -139,9 +145,50 @@ def strip_leading_type(topic: str, locale: str) -> tuple[str, str | None]:
 
 def clean_text(text: str) -> str:
     text = _FENCE.sub(" ", text or "")
+    text = _SYS_BLOCK.sub(" ", text)
+    text = _ORCA_LINE.sub(" ", text)
+    text = _ORCA_INLINE.sub(" ", text)
+    text = _ATTACHMENT.sub(" ", text)
+    text = _MD_HEADING.sub("", text)
+    text = _MD_EMPH.sub("", text)
+    text = text.replace("`", "")
     text = _SECRET.sub(" ", text)
     text = re.sub(r"https?://\S+", " ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_TRAIL_JUNK = " \t\r\n.,;:!?-—–_/\\|｜`~^*·•，。；：！？、([【「『《〈（“‘"
+_CLOSE_TO_OPEN = {
+    ")": "(",
+    "]": "[",
+    "】": "【",
+    "」": "「",
+    "』": "『",
+    "》": "《",
+    "〉": "〈",
+    "）": "（",
+    "”": "“",
+    "’": "‘",
+}
+
+
+def _trim_topic(topic: str, limit: int = 16) -> str:
+    text = (topic or "")[:limit]
+    while text:
+        stripped = text.rstrip(_TRAIL_JUNK)
+        if stripped != text:
+            text = stripped
+            continue
+        last = text[-1]
+        if last in ('"', "'") and text.count(last) % 2 == 1:
+            text = text[:-1]
+            continue
+        opener = _CLOSE_TO_OPEN.get(last)
+        if opener and text.count(last) > text.count(opener):
+            text = text[:-1]
+            continue
+        break
+    return text
 
 
 _NAV = frozenset(("常用功能", "设置", "首页", "消息", "发现", "通讯录"))
@@ -180,23 +227,23 @@ def _topic_zh(text: str, assistant: str) -> str:
         thing = re.sub(r"[了的吧呢啊]+$", "", missed.group(1))
         if "无后台" in blob and thing.startswith("分享"):
             thing = "无后台" + thing
-        topic = thing[:16].rstrip()
+        topic = _trim_topic(thing)
     else:
         keyed_at = next((i for i, clause in enumerate(clauses) if _KEY.search(clause)), -1)
         if keyed_at >= 0:
             prior = [clause for clause in clauses[:keyed_at] if 2 <= len(clause) <= 12]
             if prior and "失效" in clauses[keyed_at]:
                 noun = re.sub(r"(操作|功能|问题)$", "", prior[0])
-                topic = (noun + "失效")[:16].rstrip()
+                topic = _trim_topic(noun + "失效")
             else:
-                topic = clauses[keyed_at][:16].rstrip()
+                topic = _trim_topic(clauses[keyed_at])
         elif clauses:
-            topic = clauses[0][:16].rstrip()
+            topic = _trim_topic(clauses[0])
         else:
             topic = ""
     if topic and "长安" in topic and "长按" in (assistant or ""):
         topic = topic.replace("长安", "长按")
-    return topic
+    return _trim_topic(topic)
 
 
 def condense(text: str, locale: str, assistant: str = "") -> str:
@@ -239,19 +286,20 @@ def propose(payload: dict, cfg: dict | None = None) -> dict:
     linked = (payload.get("linkedTitle") or "").strip()
     if not user and not assistant and not linked:
         return {"title": None, "reason": "need-body"}
-    blob = f"{user}\n{assistant}\n{title}"
-    topic = condense(user, locale, assistant) or condense(assistant, locale)
+    topic = condense(user, locale, assistant)
     if (not topic or not title_is_clear(topic)) and linked:
         match = TITLE_RE.match(linked)
         if match and title_is_clear(match.group(3).strip()):
             topic = match.group(3).strip()
-            if user:
-                blob = f"{user}\n{blob}"
     if not topic or not title_is_clear(topic):
         if not user and not assistant:
             return {"title": None, "reason": "need-body"}
         return {"title": None, "reason": "unclear"}
-    built = build(day, locale, guess_type(blob, locale), topic)
+    default_type = "explore" if locale == "en" else "探索"
+    typ = guess_type(f"{title}\n{user}", locale)
+    if typ == default_type and assistant:
+        typ = guess_type(assistant, locale)
+    built = build(day, locale, typ, topic)
     if not built:
         return {"title": None, "reason": "unclear"}
     return {"title": built, "reason": "from-body"}

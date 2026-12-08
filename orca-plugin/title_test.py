@@ -105,6 +105,87 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(got["reason"], "wrapped")
         self.assertIn(" | fix | ", got["title"])
 
+    def test_strips_attachment_placeholder_from_user_prompt(self) -> None:
+        got = title.propose(
+            {
+                "title": "Gemini Bot",
+                "user": "[Image #1] \n为什么这个播放没声音",
+                "assistant": "请检查音频轨道。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got["reason"], "from-body")
+        self.assertNotIn("Image", got["title"])
+        self.assertTrue(got["title"].endswith("｜为什么这个播放没声音"))
+        self.assertEqual(title.clean_text("[File #1] [Audio #2] 语音转文字"), "语音转文字")
+
+    def test_strips_markdown_and_system_noise_and_trailing_punct(self) -> None:
+        got = title.propose(
+            {
+                "title": "Untitled",
+                "user": (
+                    "[Orca: worker ready]\n"
+                    "<<<\nSYSTEM CONTEXT\n>>>\n"
+                    "### 帮我排查 `orca-plugin` 的 **标题清洗** 与 __逻辑__"
+                ),
+                "assistant": "已处理。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got["reason"], "from-body")
+        self.assertIn("｜修复｜", got["title"])
+        topic = got["title"].split("｜", 2)[2]
+        for ch in ("`", "*", "#", "<<<", "Orca"):
+            self.assertNotIn(ch, topic)
+
+        # Truncation at 16 chars should drop trailing orphan punctuation/brackets/quotes/backslashes.
+        self.assertEqual(title._trim_topic("排查视频无声音问题配置项说明：「测试"), "排查视频无声音问题配置项说明")
+        self.assertEqual(title._trim_topic('排查视频无声音问题配置项说明\\"测试'), "排查视频无声音问题配置项说明")
+        self.assertEqual(title._trim_topic("排查视频无声音(iOS)"), "排查视频无声音(iOS)")
+
+    def test_does_not_fallback_to_assistant_when_user_is_empty(self) -> None:
+        got = title.propose(
+            {
+                "title": "Gemini Bot",
+                "user": "",
+                "assistant": "已核对本机配置：当前代理端口和环境变量均正常。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got, {"title": None, "reason": "unclear"})
+
+    def test_user_intent_is_not_overridden_by_assistant_fix_mention(self) -> None:
+        got = title.propose(
+            {
+                "title": "Untitled",
+                "user": "帮我新增安装 ChatStamp 插件的功能",
+                "assistant": "已完成插件安装，并顺便已修复之前的一个报错问题。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got["reason"], "from-body")
+        self.assertIn("｜功能｜", got["title"])
+        self.assertNotIn("｜修复｜", got["title"])
+
+    def test_wraps_real_bot_chinese_titles(self) -> None:
+        got_fix = title.propose(
+            {"title": "排查视频无声音", "atMs": 1764288000000},
+            self.cfg(),
+        )
+        self.assertEqual(got_fix["reason"], "wrapped")
+        self.assertTrue(got_fix["title"].endswith("｜修复｜排查视频无声音"))
+
+        got_feat = title.propose(
+            {"title": "工作流新增 Agent Inbox 接入点", "atMs": 1764288000000},
+            self.cfg(),
+        )
+        self.assertEqual(got_feat["reason"], "wrapped")
+        self.assertTrue(got_feat["title"].endswith("｜功能｜工作流新增 Agent Inbox 接入点"))
+
 
 if __name__ == "__main__":
     raise SystemExit(unittest.main())

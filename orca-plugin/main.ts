@@ -1,6 +1,6 @@
 // Orca transpiles this file on load. Titles come from orca-plugin/title.py.
 import { spawn } from 'node:child_process'
-import { readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -21,21 +21,54 @@ const TITLE_PY = path.join(ROOT, 'title.py')
 const LEGACY_STAMPS = path.join(homedir(), '.config', 'chat-stamp', 'orca-plugin-stamps.json')
 const DELAY_MS = 4000
 const MAX_STAMP = 40
+const MACOS_ORCA_BIN = '/Applications/Orca.app/Contents/Resources/bin/orca'
+const BOT_CHATS_TTL_MS = 5000
 
 type AgentRow = {
   orcaSessionId?: string
   kind?: string
   agent?: string
+  workspace?: string | null
   paneKey?: string
   title?: string | null
   state?: string
   updatedAt?: number
 }
 
+type BotChatRow = {
+  id?: string
+  title?: string | null
+  home?: boolean
+}
+
 type TermRow = { handle?: string; tabId?: string; leafId?: string }
 
 const pending = new Map<string, ReturnType<typeof setTimeout>>()
 const inflight = new Set<string>()
+const botChatsCache = new Map<string, { at: number; chats: BotChatRow[] | null }>()
+
+function resolveOrcaBin(): string {
+  const override = process.env.ORCA_CLI_COMMAND?.trim()
+  if (override) return override
+  const names = process.platform === 'win32' ? ['orca.exe', 'orca.cmd', 'orca'] : ['orca']
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      try {
+        if (statSync(candidate).isFile()) return candidate
+      } catch {
+        // Ignore missing or unreadable PATH entries.
+      }
+    }
+  }
+  if (process.platform === 'darwin' && existsSync(MACOS_ORCA_BIN)) return MACOS_ORCA_BIN
+  return 'orca'
+}
+
+function runOrca(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return run(resolveOrcaBin(), args)
+}
 
 function run(cmd: string, args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -74,13 +107,28 @@ function parseResult<T>(stdout: string): T | null {
 async function agentRows(activeOnly: boolean): Promise<AgentRow[]> {
   const args = ['agent', 'list', '--json']
   if (activeOnly) args.splice(2, 0, '--worktree', 'active')
-  const proc = await run('orca', args)
+  const proc = await runOrca(args)
   const result = parseResult<{ agents?: AgentRow[] }>(proc.stdout)
   return result?.agents ?? []
 }
 
+async function botChats(workspace: string): Promise<BotChatRow[] | null> {
+  const now = Date.now()
+  const cached = botChatsCache.get(workspace)
+  if (cached && now - cached.at < BOT_CHATS_TTL_MS) return cached.chats
+  const proc = await runOrca(['bot', 'chats', '--bot', workspace, '--json'])
+  if (proc.code !== 0) {
+    botChatsCache.set(workspace, { at: now, chats: null })
+    return null
+  }
+  const result = parseResult<{ chats?: BotChatRow[] }>(proc.stdout)
+  const chats = Array.isArray(result?.chats) ? result.chats : null
+  botChatsCache.set(workspace, { at: now, chats })
+  return chats
+}
+
 async function terminalHandle(paneKey: string): Promise<string | null> {
-  const proc = await run('orca', ['terminal', 'list', '--json'])
+  const proc = await runOrca(['terminal', 'list', '--json'])
   const result = parseResult<{ terminals?: TermRow[] }>(proc.stdout)
   for (const term of result?.terminals ?? []) {
     if (term.tabId && term.leafId && `${term.tabId}:${term.leafId}` === paneKey && term.handle) {
@@ -98,7 +146,7 @@ function pickUser(texts: string[]): string {
 }
 
 async function transcript(sessionId: string): Promise<{ user: string; assistant: string }> {
-  const proc = await run('orca', ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'])
+  const proc = await runOrca(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'])
   const result = parseResult<{ entries?: { kind?: string; role?: string; text?: string }[] }>(proc.stdout)
   const users: string[] = []
   let assistant = ''
@@ -243,12 +291,12 @@ async function rename(row: AgentRow, title: string): Promise<boolean> {
   const id = row.orcaSessionId
   if (!id) return false
   let ok = false
-  const chat = await run('orca', ['chat', 'rename', '--session', id, '--name', title, '--json'])
+  const chat = await runOrca(['chat', 'rename', '--session', id, '--name', title, '--json'])
   if (chat.code === 0) ok = true
   if (row.kind === 'terminal' && row.paneKey) {
     const handle = await terminalHandle(row.paneKey)
     if (handle) {
-      const term = await run('orca', ['terminal', 'rename', '--terminal', handle, '--title', title, '--json'])
+      const term = await runOrca(['terminal', 'rename', '--terminal', handle, '--title', title, '--json'])
       if (term.code === 0) ok = true
     }
   }
@@ -260,10 +308,18 @@ async function stampRow(orca: OrcaWorkerApi, row: AgentRow): Promise<boolean> {
   if (!id || inflight.has(id)) return false
   inflight.add(id)
   try {
-    const title = (row.title || '').trim()
     const atMs = row.updatedAt || Date.now()
     // Antigravity keeps the turn in `working` after the reply, so `done` never arrives.
     if (row.state === 'working' && row.agent !== 'antigravity') return false
+    let title = (row.title || '').trim()
+    const workspace = (row.workspace || '').trim()
+    if (row.kind === 'chat' && workspace && (!title || title === workspace)) {
+      const chats = await botChats(workspace)
+      const match = chats?.find((chat) => chat.id === id)
+      if (match?.home === true) return false
+      const botTitle = (match?.title || '').trim()
+      if (botTitle) title = botTitle
+    }
     const remembered = (await loadStamps(orca))[id]
     let decision = await propose({ title, user: '', assistant: '', atMs })
     if (decision.reason === 'formatted') return false
